@@ -5,10 +5,9 @@ import (
 	"strings"
 )
 
-func Double(value int) int {
-	return value * 2
+func Triple(value int) int {
+	return value * 3
 }
-
 func IsEven(value int) bool {
 	return value%2 == 0
 }
