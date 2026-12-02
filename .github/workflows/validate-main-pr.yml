@@ -130,6 +130,7 @@ jobs:
           fi
 
           kept=false
+          backup=""
           if [ -n "$manual" ]; then
             echo "Keeping manual commits on $SYNC_BRANCH:"
             echo "$manual"
@@ -138,7 +139,13 @@ jobs:
               kept=true
             else
               git merge --abort
-              echo "::warning::Manual commits on $SYNC_BRANCH conflict with new main changes; rebuilding from main."
+              # The new main changes conflict with that manual work. Don't drop it
+              # silently and don't leave the PR on stale content: save it to a backup
+              # branch, rebuild from main, and (below) skip auto-merge and notify.
+              backup="$SYNC_BRANCH-resolution-${old_sha:0:7}"
+              git push origin "$old_sha:refs/heads/$backup"
+              echo "backup=$backup" >> "$GITHUB_OUTPUT"
+              echo "::warning::Manual commits on $SYNC_BRANCH conflict with new main changes; saved them to $backup and rebuilt from main."
             fi
           fi
           if [ "$kept" = false ]; then
@@ -182,9 +189,22 @@ jobs:
               # applies exactly "what main changed since then" to the target.
               # It is a normal three-way merge; anything both sides changed
               # differently since that point is still a conflict.
+              # The candidate must come after every real merge base: an older one
+              # would treat changes the target already made (e.g. a revert) as never
+              # having happened and silently overwrite them.
               target_tree="$(git rev-parse "origin/$TARGET^{tree}")"
+              real_bases="$(git merge-base --all HEAD "origin/$TARGET")"
               better_base=""
               for c in $(git rev-list --first-parent --max-count=200 origin/main); do
+                after_all_bases=true
+                for b in $real_bases; do
+                  if ! git merge-base --is-ancestor "$b" "$c"; then
+                    after_all_bases=false
+                    break
+                  fi
+                done
+                # Older first-parent commits can only be further back: stop looking.
+                [ "$after_all_bases" = true ] || break
                 if out="$(git merge-tree --write-tree "origin/$TARGET" "$c" 2>/dev/null)" &&
                    [ "${out%%$'\n'*}" = "$target_tree" ]; then
                   better_base="$c"
@@ -242,7 +262,8 @@ jobs:
           The source branch, \`$SYNC_BRANCH\`, is managed automatically:
           - If there are no conflicts, this PR auto-merges (merge commit) once all required checks pass.
           - If there are conflicts, it stays open and is labelled \`sync-conflict\`. Resolve them on \`$SYNC_BRANCH\`
-            and merge this PR; the workflow keeps your resolution if \`main\` changes again in the meantime.
+            and merge this PR. If \`main\` changes again before then, your resolution is kept; if the new changes
+            conflict with it, it is saved to a \`$SYNC_BRANCH-resolution-*\` branch and you are notified.
 
           Do not add development commits to the synchronization branch. **Do not squash-merge this PR.**
           EOF
@@ -282,7 +303,8 @@ jobs:
         id: automerge
         if: >
           steps.check.outputs.required == 'true' &&
-          steps.branch.outputs.conflicts == 'false'
+          steps.branch.outputs.conflicts == 'false' &&
+          steps.branch.outputs.backup == ''
         env:
           PR: ${{ steps.pr.outputs.number }}
         run: |
@@ -301,9 +323,12 @@ jobs:
       - name: Flag conflicts and notify
         if: >
           steps.check.outputs.required == 'true' &&
-          (steps.branch.outputs.conflicts == 'true' || steps.automerge.outputs.failed == 'true')
+          (steps.branch.outputs.conflicts == 'true' ||
+           steps.branch.outputs.backup != '' ||
+           steps.automerge.outputs.failed == 'true')
         env:
           CONFLICTS: ${{ steps.branch.outputs.conflicts }}
+          BACKUP_BRANCH: ${{ steps.branch.outputs.backup }}
           FILES: ${{ steps.branch.outputs.files }}
           PR: ${{ steps.pr.outputs.number }}
           PUSHED_BY: ${{ github.actor }}
@@ -337,10 +362,22 @@ jobs:
           \`\`\`
           HOWTO
           )"
+          elif [ -n "$BACKUP_BRANCH" ]; then
+            problem=":warning: New \`main\` changes conflicted with the manual commits on \`$SYNC_BRANCH\`, so the branch was rebuilt from \`main\`. It now merges cleanly, but was not merged automatically because manual work was set aside."
+            ask="please check this PR and merge it"
+            howto=""
           else
             problem=":warning: This sync PR could not be merged automatically (see the workflow run: checks, branch protection or repo auto-merge setting)."
             ask="please check and merge this PR"
             howto=""
+          fi
+          if [ -n "$BACKUP_BRANCH" ]; then
+            howto="$(cat <<BACKUP
+          $howto
+
+          The previous manual commits (e.g. a conflict resolution) were saved to \`$BACKUP_BRANCH\`. Reuse what you need from there, then delete that branch.
+          BACKUP
+          )"
           fi
           gh pr comment "$PR" --body "$(cat <<EOF
           $problem
